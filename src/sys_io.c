@@ -14,6 +14,8 @@ int sys_io_init(void) {
         log_event("ERROR: Failed to open /dev/uinput");
         return -1;
     }
+    /* 防止子进程通过 fork/exec 继承此 fd 导致意外交互 */
+    fcntl(uinput_fd, F_SETFD, FD_CLOEXEC);
 
     ioctl(uinput_fd, UI_SET_EVBIT, EV_KEY);
     ioctl(uinput_fd, UI_SET_EVBIT, EV_REP);

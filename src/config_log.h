@@ -13,8 +13,8 @@ int get_mapped_key(int bit);
 // 判断某个 bit 是否为退出键
 int is_exit_key(int bit);
 
-// 杀掉黑名单进程
-void kill_blacklisted_processes(void);
+// 杀掉黑名单进程，返回被杀掉的进程数量
+int kill_blacklisted_processes(void);
 
 #endif
 

@@ -1,13 +1,16 @@
 #include "config_log.h"
 #include "hw_input.h"
 #include "sys_io.h"
+#include "bl_control.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>  // 用于获取系统精确 uptime
 
 #define PID_FILE "/var/run/gpio_keypad.pid"
+#define TARGET_STABLE_UPTIME 8  // 目标稳定时间
 
 volatile sig_atomic_t running = 1;
 
@@ -44,65 +47,150 @@ void daemonize() {
 }
 
 int main() {
-    // 1. 初始化转为后台守护进程
+    // 1. 转为后台守护进程
     daemonize();
 
-    // 2. 绑定安全退出信号 (让资源得以析构)
+    // 2. 绑定信号
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
     log_event("--- Virtual Keypad Daemon Started ---");
 
-    // 3. 首次加载配置文件
+    // 3. 加载配置
     config_check_and_load();
 
-    // 4. 系统 IO 层初始化 (向内核注册设备)
-    if (sys_io_init() < 0) goto cleanup;
+    // ==================== 步骤 4：偷天换日 ====================
+    // 立即向系统注册虚拟键盘 (uinput)，保证 Linux 尽快识别输入设备
+    while (sys_io_init() < 0 && running) {
+        log_event("WARN: Waiting for /dev/uinput...");
+        sleep(1);
+    }
+    log_event("SUCCESS: Virtual keyboard registered with OS immediately.");
 
-    // 5. 硬件层初始化
-    if (hw_input_init() < 0) goto cleanup;
+    // ==================== 步骤 5：等待系统总线稳定 ====================
+    struct sysinfo info;
+    if (sysinfo(&info) == 0) {
+        log_event("INFO: Current system uptime is %lds.", info.uptime);
+        if (info.uptime < TARGET_STABLE_UPTIME) {
+            long wait_sec = TARGET_STABLE_UPTIME - info.uptime;
+            log_event("INFO: Holding I2C attach for %lds (waiting until uptime >= %ds)...", wait_sec, TARGET_STABLE_UPTIME);
+            
+            while (running) {
+                sysinfo(&info);
+                if (info.uptime >= TARGET_STABLE_UPTIME) break;
+                sleep(1);
+            }
+        }
+    }
+
+    if (!running) goto cleanup;
+
+    // ==================== 步骤 6：挂载 I2C 并探测 0x08 ====================
+    log_event("INFO: Target uptime reached. Attempting I2C bus attachment...");
+    while (hw_input_init() < 0 && running) {
+        log_event("WARN: I2C 0x08 attachment failed. Retrying in 1s...");
+        sleep(1);
+    }
+    if (!running) goto cleanup;
 
     int loop_counter = 0;
-    
-    // 消抖用的状态记录器
+    int i2c_error_count = 0;
+    int first_10_samples_count = 0; // 打印前 10 次采样的计数器
+
+    /* 屏幕状态缓存：-1 未初始化, 0 关闭, 1 打开 */
+    int screen_on = -1;
+
     uint16_t current_raw_state = 0;
     uint16_t last_raw_state = 0;
     uint16_t validated_state = 0;
     uint16_t last_validated_state = 0;
 
-    // 6. 主循环：强实时、消抖与事件分发
+    // 7. 主循环
+    // 在进入主循环前，初始化一次屏幕状态，避免每次按键都用 system()
+    {
+        int q = bl_query_gpio();
+        if (q == 0 || q == 1) {
+            screen_on = q;
+            log_event("INFO: Initial screen state read -> %d", screen_on);
+        } else {
+            screen_on = 1; // 保守假设屏幕开启，避免误抑制按键
+            log_event("WARN: Failed to query initial screen state via sysfs, assuming ON.");
+        }
+    }
+
     while (running) {
-        // 每 50 次循环 (约 1 秒) 检查一次配置文件更新状态 (避免占用过多 IO)
+        // 热重载配置检查
         if (++loop_counter >= 50) {
             config_check_and_load();
             loop_counter = 0;
         }
 
-        // 读取硬件原始状态
+        // 读取硬件
         if (hw_input_read(&current_raw_state) == 0) {
             
-            // --- 简单的双次采样消抖 ---
-            // 如果当前读取的值和上一次 (20ms前) 一样，说明状态稳定了
+            // --- 输出挂上 0x08 后的前 10 次扫描结果 ---
+            if (first_10_samples_count < 10) {
+                first_10_samples_count++;
+                log_event("SAMPLE [#%02d/10]: Read raw data from 0x08 -> [0x%04X]", 
+                          first_10_samples_count, current_raw_state);
+            }
+
+            if (i2c_error_count > 0) {
+                log_event("INFO: I2C bus read recovered.");
+                i2c_error_count = 0; 
+            }
+
+            // 双次采样消抖
             if (current_raw_state == last_raw_state) {
                 validated_state = current_raw_state;
             }
             last_raw_state = current_raw_state;
 
-            // 比较消抖后的稳定状态是否发生变化
+            // 触发事件
             if (validated_state != last_validated_state) {
                 for (int i = 0; i < 16; i++) {
                     int was_pressed = (last_validated_state & (1 << i));
                     int is_pressed  = (validated_state & (1 << i));
 
                     if (was_pressed != is_pressed) {
-                        // 逻辑：如果是系统退出键，且动作是"按下"
+                        /* 如果屏幕当前被认为关闭，则任何按键的第一动作是点亮屏幕并吞掉本次事件 */
+                        if (is_pressed && screen_on == 0) {
+                            if (bl_set_gpio(1) == 0) {
+                                log_event("ACTION: Screen lit by key press (bit %d)", i);
+                                screen_on = 1;
+                            } else {
+                                log_event("WARN: Failed to set backlight GPIO to 1 on key press (bit %d)", i);
+                            }
+                            continue; /* 吞掉本次按键 */
+                        }
+
                         if (is_exit_key(i)) {
                             if (is_pressed) {
-                                kill_blacklisted_processes();
+                                int killed = kill_blacklisted_processes();
+                                if (killed > 0) {
+                                    /* 已经杀掉黑名单进程，退出功能已完成 */
+                                    continue;
+                                }
+
+                                /* 非黑名单：查询并可能关闭屏幕（使用 system）*/
+                                int q = bl_query_gpio();
+                                if (q == 0 || q == 1) {
+                                    screen_on = q;
+                                    log_event("INFO: bl_query_gpio returned %d", q);
+                                } else {
+                                    log_event("WARN: bl_query_gpio failed during exit-key handling");
+                                }
+
+                                if (screen_on == 1) {
+                                    if (bl_set_gpio(0) == 0) {
+                                        log_event("ACTION: Screen turned OFF by exit-key");
+                                        screen_on = 0;
+                                    } else {
+                                        log_event("ERROR: Failed to set backlight GPIO to 0 to turn off screen");
+                                    }
+                                }
                             }
-                        } 
-                        // 逻辑：常规按键映射
-                        else {
+                        } else {
                             int keycode = get_mapped_key(i);
                             if (keycode > 0) {
                                 sys_io_emit_key(keycode, is_pressed ? 1 : 0);
@@ -112,14 +200,26 @@ int main() {
                 }
                 last_validated_state = validated_state;
             }
+        } else {
+            // I2C 读取失败处理
+            i2c_error_count++;
+            if (i2c_error_count == 25) { // 500ms 持续失败
+                log_event("ERROR: I2C read lost. Re-opening I2C bus...");
+                hw_input_close();
+                while (hw_input_init() < 0 && running) {
+                    sleep(1);
+                }
+                last_raw_state = 0;
+                validated_state = 0;
+                last_validated_state = 0;
+                i2c_error_count = 0;
+            }
         }
 
-        // 休眠 20ms。这个时间是天然的轮询间隔，也正好配合双次采样的消抖
-        usleep(20000); 
+        usleep(20000); // 20ms
     }
 
 cleanup:
-    // 7. 退出析构阶段：安全清理所有描述符与资源，不残留
     hw_input_close();
     sys_io_close();
     unlink(PID_FILE);

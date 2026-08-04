@@ -124,7 +124,8 @@ int is_exit_key(int bit) {
     return bit == exit_key_bit;
 }
 
-void kill_blacklisted_processes(void) {
+int kill_blacklisted_processes(void) {
+    int killed = 0;
     DIR *dir;
     struct dirent *ent;
     if ((dir = opendir("/proc")) != NULL) {
@@ -140,8 +141,16 @@ void kill_blacklisted_processes(void) {
                         for (int i = 0; i < blacklist_count; i++) {
                             if (strcmp(comm, blacklist[i]) == 0) {
                                 pid_t pid = atoi(ent->d_name);
-                                kill(pid, SIGKILL);
-                                log_event("ACTION: Killed blacklisted process %s (PID: %d)", comm, pid);
+                                if (pid <= 1 || pid == getpid()) {
+                                    log_event("WARN: Skipping attempt to kill pid %d (protected)", pid);
+                                    break;
+                                }
+                                if (kill(pid, SIGKILL) == 0) {
+                                    killed++;
+                                    log_event("ACTION: Killed blacklisted process %s (PID: %d)", comm, pid);
+                                } else {
+                                    log_event("WARN: Failed to kill blacklisted process %s (PID: %d)", comm, pid);
+                                }
                                 break;
                             }
                         }
@@ -152,5 +161,6 @@ void kill_blacklisted_processes(void) {
         }
         closedir(dir);
     }
+    return killed;
 }
 
