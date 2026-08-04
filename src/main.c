@@ -10,6 +10,12 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>  // 用于获取系统精确 uptime
+#include <sys/time.h>
+
+static uint64_t now_ms(void) {
+    struct timeval tv; gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
 
 #define PID_FILE "/var/run/gpio_keypad.pid"
 #define TARGET_STABLE_UPTIME 8  // 目标稳定时间
@@ -93,11 +99,27 @@ int main() {
         log_event("WARN: I2C 0x08 attachment failed. Retrying in 1s...");
         sleep(1);
     }
-    if (!running) goto cleanup;
-
     int loop_counter = 0;
     int i2c_error_count = 0;
     int first_10_samples_count = 0; // 打印前 10 次采样的计数器
+    int saved_volume = -1;
+    int saved_volume_applied = 0;
+    uint64_t last_volume_scan_ms = 0;
+
+    if (vol_load_persistent_percent(&saved_volume) == 0) {
+        log_event("INFO: Loaded persistent initial volume %d", saved_volume);
+    } else {
+        saved_volume = -1;
+    }
+
+    if (saved_volume >= 0 && vol_card1_present()) {
+        if (vol_set_percent(saved_volume) >= 0) {
+            saved_volume_applied = 1;
+            log_event("INFO: Applied persistent initial volume %d to card1", saved_volume);
+        } else {
+            log_event("WARN: Failed to apply persistent initial volume %d to card1", saved_volume);
+        }
+    }
 
     /* 屏幕状态缓存：-1 未初始化, 0 关闭, 1 打开 */
     int screen_on = -1;
@@ -201,14 +223,21 @@ int main() {
                                         int delta = (i == 0) ? 5 : -5; // 0 -> +5, 1 -> -5
                                         int newv = vol_change_by(delta);
                                         if (newv >= 0) {
-                                            osd_show_volume(newv, 1500);
+                                            osd_show_volume(newv, 2000);
                                             log_event("ACTION: Volume adjusted to %d%% by key %d", newv, i);
+                                            if (vol_save_persistent_percent(newv) == 0) {
+                                                saved_volume = newv;
+                                                log_event("INFO: Persisted volume %d to file", newv);
+                                            } else {
+                                                log_event("WARN: Failed to persist volume %d", newv);
+                                            }
+                                            saved_volume_applied = 1;
                                         } else {
-                                            osd_show_text("Vol adjust failed", 1500);
+                                            osd_show_text("Vol adjust failed", 2000);
                                             log_event("ERROR: Volume adjust failed for key %d", i);
                                         }
                                     } else {
-                                        osd_show_text("Can't found SPK", 1500);
+                                        osd_show_text("Can't found SPK", 2000);
                                         log_event("INFO: USB speaker not found; volume keys ignored");
                                     }
                                 } else {
@@ -248,6 +277,26 @@ int main() {
                 i2c_error_count = 0;
             }
         }
+
+        uint64_t now = now_ms();
+        if (saved_volume >= 0 && now - last_volume_scan_ms >= 1000) {
+            last_volume_scan_ms = now;
+            if (vol_card1_present()) {
+                if (!saved_volume_applied) {
+                    if (vol_set_percent(saved_volume) >= 0) {
+                        saved_volume_applied = 1;
+                        log_event("INFO: Applied persistent initial volume %d to card1", saved_volume);
+                    } else {
+                        log_event("WARN: Failed to apply persistent initial volume %d to card1", saved_volume);
+                    }
+                }
+            } else {
+                saved_volume_applied = 0;
+            }
+        }
+
+        /* Periodic OSD tick to expire or refresh overlay. */
+        osd_tick();
 
         usleep(20000); // 20ms
     }

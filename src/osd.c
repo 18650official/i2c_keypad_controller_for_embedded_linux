@@ -71,42 +71,75 @@ static void draw_char(int x, int y, char c, uint16_t fg, uint16_t bg) {
     }
 }
 
-static void draw_text_internal(const char *txt) {
+static void osd_restore_saved_pixels(int width, int height, int x, int y) {
+    if (!saved_pixels) return;
+    for (int row = 0; row < height; row++) {
+        uint16_t *dst = fb_mem + (y + row) * scr_w + x;
+        memcpy(dst, saved_pixels + row * width, width * 2);
+    }
+}
+
+static int osd_save_pixels(void) {
+    if (saved_pixels) {
+        free(saved_pixels);
+        saved_pixels = NULL;
+    }
+    saved_pixels = malloc(osd_w * osd_h * 2);
+    if (!saved_pixels) return -1;
+    for (int row = 0; row < osd_h; row++) {
+        uint16_t *src = fb_mem + (osd_y + row) * scr_w + osd_x;
+        memcpy(saved_pixels + row * osd_w, src, osd_w * 2);
+    }
+    return 0;
+}
+
+static void osd_render_text(const char *txt) {
     int len = strlen(txt);
     osd_w = len * 8 + 8;
     osd_h = 16 + 8;
     osd_x = 0;
     osd_y = scr_h - osd_h;
 
-    /* save original pixels only if not already saved. This ensures redraws while
-       the OSD is active don't overwrite the original saved content. */
-    if (!saved_pixels) {
-        saved_pixels = malloc(osd_w * osd_h * 2);
-        if (!saved_pixels) return;
-        for (int row=0; row<osd_h; row++) {
-            uint16_t *src = fb_mem + (osd_y + row) * scr_w + osd_x;
-            memcpy(saved_pixels + row * osd_w, src, osd_w * 2);
-        }
-    }
-
     // draw background black
-    for (int row=0; row<osd_h; row++) {
-        for (int col=0; col<osd_w; col++) draw_pixel(osd_x + col, osd_y + row, 0x0000);
+    for (int row = 0; row < osd_h; row++) {
+        for (int col = 0; col < osd_w; col++) draw_pixel(osd_x + col, osd_y + row, 0x0000);
     }
     // draw text in white with padding 4,4
     int cx = osd_x + 4;
     int cy = osd_y + 4;
-    for (int i=0; i<len; i++) draw_char(cx + i*8, cy, txt[i], 0xFFFF, 0x0000);
+    for (int i = 0; i < len; i++) draw_char(cx + i*8, cy, txt[i], 0xFFFF, 0x0000);
+}
+
+static int osd_prepare_text(const char *txt) {
+    int len = strlen(txt);
+    int old_w = osd_w;
+    int old_h = osd_h;
+    int old_x = osd_x;
+    int old_y = osd_y;
+
+    osd_w = len * 8 + 8;
+    osd_h = 16 + 8;
+    osd_x = 0;
+    osd_y = scr_h - osd_h;
+
+    if (saved_pixels) {
+        if (old_w > 0 && old_h > 0) {
+            osd_restore_saved_pixels(old_w, old_h, old_x, old_y);
+        }
+        free(saved_pixels);
+        saved_pixels = NULL;
+    }
+
+    if (osd_save_pixels() != 0) return -1;
+    osd_render_text(txt);
+    return 0;
 }
 
 void osd_show_text(const char *text, int timeout_ms) {
     if (osd_init() != 0) return;
     strncpy(osd_text, text, sizeof(osd_text)-1);
     osd_text[sizeof(osd_text)-1] = '\0';
-    /* ensure we save current framebuffer before drawing; if an OSD was already active,
-       free previous saved buffer so we capture the new underlying pixels. */
-    if (saved_pixels) { free(saved_pixels); saved_pixels = NULL; }
-    draw_text_internal(osd_text);
+    if (osd_prepare_text(osd_text) != 0) return;
     osd_active = 1;
     osd_expire_ms = now_ms() + (uint64_t)timeout_ms;
 }
@@ -121,16 +154,10 @@ void osd_tick(void) {
     if (!osd_active) return;
     uint64_t t = now_ms();
     if (t > osd_expire_ms) {
-        // restore
-        for (int row=0; row<osd_h; row++) {
-            uint16_t *dst = fb_mem + (osd_y + row) * scr_w + osd_x;
-            memcpy(dst, saved_pixels + row * osd_w, osd_w * 2);
-        }
+        /* restore original region and deactivate */
+        osd_restore_saved_pixels(osd_w, osd_h, osd_x, osd_y);
         free(saved_pixels); saved_pixels = NULL;
         osd_active = 0;
-    } else {
-        // redraw to ensure visibility
-        draw_text_internal(osd_text);
     }
 }
 
