@@ -2,6 +2,8 @@
 #include "hw_input.h"
 #include "sys_io.h"
 #include "bl_control.h"
+#include "vol_control.h"
+#include "osd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -188,6 +190,37 @@ int main() {
                                     } else {
                                         log_event("ERROR: Failed to set backlight GPIO to 0 to turn off screen");
                                     }
+                                }
+                            }
+                        } else if (i == 0 || i == 1) {
+                            // Volume keys (I2C scan codes 0 and 1)
+                            if (is_pressed) {
+                                // Only act as volume keys when any whitelisted process is running
+                                if (vol_whitelist_active()) {
+                                    if (vol_card1_present()) {
+                                        int delta = (i == 0) ? 5 : -5; // 0 -> +5, 1 -> -5
+                                        int newv = vol_change_by(delta);
+                                        if (newv >= 0) {
+                                            osd_show_volume(newv, 1500);
+                                            log_event("ACTION: Volume adjusted to %d%% by key %d", newv, i);
+                                        } else {
+                                            osd_show_text("Vol adjust failed", 1500);
+                                            log_event("ERROR: Volume adjust failed for key %d", i);
+                                        }
+                                    } else {
+                                        osd_show_text("Can't found SPK", 1500);
+                                        log_event("INFO: USB speaker not found; volume keys ignored");
+                                    }
+                                } else {
+                                    // Not whitelisted: pass through as normal key
+                                    int keycode = get_mapped_key(i);
+                                    if (keycode > 0) sys_io_emit_key(keycode, 1);
+                                }
+                            } else {
+                                // key release: if passed through earlier, emit release
+                                if (!vol_whitelist_active()) {
+                                    int keycode = get_mapped_key(i);
+                                    if (keycode > 0) sys_io_emit_key(keycode, 0);
                                 }
                             }
                         } else {

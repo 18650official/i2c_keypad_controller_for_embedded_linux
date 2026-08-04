@@ -16,5 +16,8 @@ int is_exit_key(int bit);
 // 杀掉黑名单进程，返回被杀掉的进程数量
 int kill_blacklisted_processes(void);
 
+// VOL 白名单匹配：如果任一运行中的进程名匹配白名单，返回 1，否则 0
+int vol_whitelist_active(void);
+
 #endif
 

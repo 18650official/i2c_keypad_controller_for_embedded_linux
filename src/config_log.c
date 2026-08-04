@@ -17,6 +17,8 @@ static int key_map[16] = {0};
 static int exit_key_bit = -1;
 static char blacklist[32][64];
 static int blacklist_count = 0;
+static char vol_whitelist[32][64];
+static int vol_whitelist_count = 0;
 static time_t last_mtime = 0;
 
 void log_event(const char *format, ...) {
@@ -88,6 +90,10 @@ static void parse_config() {
                 if (blacklist_count < 32) {
                     snprintf(blacklist[blacklist_count++], sizeof(blacklist[0]), "%s", val);
                 }
+            } else if (strcmp(key, "VOL_WHITELIST") == 0) {
+                if (vol_whitelist_count < 32) {
+                    snprintf(vol_whitelist[vol_whitelist_count++], sizeof(vol_whitelist[0]), "%s", val);
+                }
             } else {
                 int bit = atoi(key);
                 if (bit >= 0 && bit < 16) {
@@ -98,6 +104,37 @@ static void parse_config() {
     }
     fclose(fp);
     log_event("SUCCESS: Configuration loaded/reloaded into memory.");
+}
+
+int vol_whitelist_active(void) {
+    DIR *dir;
+    struct dirent *ent;
+    if (vol_whitelist_count == 0) return 0; // empty means disabled
+    if ((dir = opendir("/proc")) != NULL) {
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] >= '0' && ent->d_name[0] <= '9') {
+                char path[512];
+                snprintf(path, sizeof(path), "/proc/%s/comm", ent->d_name);
+                FILE *f = fopen(path, "r");
+                if (f) {
+                    char comm[256];
+                    if (fgets(comm, sizeof(comm), f) != NULL) {
+                        trim_newline(comm);
+                        for (int i = 0; i < vol_whitelist_count; i++) {
+                            if (strcmp(comm, vol_whitelist[i]) == 0) {
+                                fclose(f);
+                                closedir(dir);
+                                return 1;
+                            }
+                        }
+                    }
+                    fclose(f);
+                }
+            }
+        }
+        closedir(dir);
+    }
+    return 0;
 }
 
 void config_check_and_load(void) {
