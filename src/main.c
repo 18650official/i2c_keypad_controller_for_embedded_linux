@@ -2,6 +2,7 @@
 #include "hw_input.h"
 #include "sys_io.h"
 #include "bl_control.h"
+#include "mpu6050.h"
 #include "vol_control.h"
 #include "osd.h"
 #include <stdio.h>
@@ -99,6 +100,8 @@ int main() {
         log_event("WARN: I2C 0x08 attachment failed. Retrying in 1s...");
         sleep(1);
     }
+    // 启动 MPU6050 背景线程（独立于主循环，不阻塞）
+    mpu_start();
     int loop_counter = 0;
     int i2c_error_count = 0;
     int first_10_samples_count = 0; // 打印前 10 次采样的计数器
@@ -303,6 +306,8 @@ int main() {
 
 cleanup:
     hw_input_close();
+    // 停止 MPU 背景线程
+    mpu_stop();
     sys_io_close();
     unlink(PID_FILE);
     log_event("--- Daemon Exited Cleanly ---");
